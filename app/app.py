@@ -3,6 +3,10 @@
 自动轮询本地样例交换机的 32 位字节计数器，按端口线速解算速率；
 滚动 60 秒查询限额（漏答照样占额度）；网页可设置线速/限额/间隔/
 模拟流量，并可注入"设备重启""不应答"两类故障。
+
+联口协商模式：值班员分别设置本端/对端允许的速率档位，可让协商回执
+晚到；协商成功取最高共同档，旧代号晚到回执一律不生效；无共同档或
+任一端撤下在用档立即停发（逻辑见 negotiation.NegotiationFSM）。
 """
 import os
 import threading
@@ -12,12 +16,17 @@ from collections import deque
 import requests
 from flask import Flask, flash, jsonify, redirect, render_template, request, url_for
 
+from negotiation import (CANONICAL_TIERS, LINKED, NEGOTIATING, STOPPED,
+                         NegotiationFSM, STATUS_LABELS as NEG_STATUS_LABELS,
+                         fmt_tier)
 from ratecalc import COUNTER_MODULUS, OK, solve_rate
 
 SWITCH_URL = os.environ.get("SWITCH_URL", "http://localhost:8001").rstrip("/")
 POLL_TIMEOUT_S = float(os.environ.get("POLL_TIMEOUT_S", "2.0"))
+NEG_TIMEOUT_S = float(os.environ.get("NEG_TIMEOUT_S", "65"))
 QUOTA_WINDOW_S = 60.0          # 滚动限额窗口
 HISTORY_LEN = 200              # 页面保留的轮询记录条数
+NEG_HISTORY_LEN = 100          # 页面保留的协商记录条数
 
 app = Flask(__name__)
 app.secret_key = os.urandom(16)
@@ -42,6 +51,13 @@ state = {
     "history": deque(maxlen=HISTORY_LEN),
 }
 
+# 联口协商：FSM 持本端视角；delay_s 是值班员设置的回执晚到秒数（随请求下发）
+fsm = NegotiationFSM(CANONICAL_TIERS)
+neg_delay_s = 0.0
+neg_history = deque(maxlen=NEG_HISTORY_LEN)
+switch_summary = {"reachable": None, "effective_tier_bps": None,
+                  "stop_reason": None, "sent_bytes": None}
+
 STATUS_LABELS = {
     "init": "初始化",
     "baseline": "建立基线",
@@ -51,6 +67,10 @@ STATUS_LABELS = {
     "timeout": "设备未应答",
     "reboot": "设备重启",
     "quota": "额度不足跳过",
+    "neg_linked": "协商成功",
+    "neg_stopped": "协商停发",
+    "neg_stale": "旧回执作废",
+    "neg_failed": "协商请求失败",
 }
 
 
@@ -124,6 +144,19 @@ def poll_once():
             state["last_reading"] = cur
             _record("reboot", "设备重启（启动标识变化），计数器已清零，重新建立基线",
                     counter=counter)
+            # 协商结果随重启失效：本端停发并作废在途协商代号
+            fsm.effective_tier = None
+            fsm.status = STOPPED
+            fsm.stop_reason = "设备重启，协商结果失效，等待重新协商"
+            fsm.gen += 1
+            _neg_record("neg_stopped", fsm.stop_reason,
+                        stop_reason=fsm.stop_reason)
+            try:
+                requests.post(SWITCH_URL + "/control/effective",
+                              json={"tier_bps": None, "reason": fsm.stop_reason},
+                              timeout=2)
+            except requests.RequestException:
+                pass
             return
         elapsed = cur["t"] - prev["t"]
         res = solve_rate(prev["counter"], cur["counter"], elapsed,
@@ -148,6 +181,163 @@ def poller_loop():
         time.sleep(max(0.2, interval))
 
 
+# ---------------------------------------------------------------- 联口协商
+
+def _neg_record(event, detail, *, gen=None, tier_bps=None, stop_reason=None):
+    """追加一条协商历史。调用方须持有 lock。"""
+    now = time.time()
+    neg_history.append({
+        "ts": time.strftime("%H:%M:%S", time.localtime(now)),
+        "event": event,
+        "detail": detail,
+        "gen": fsm.gen if gen is None else gen,
+        "fsm_status": fsm.status,
+        "tier_bps": tier_bps,
+        "tier_label": fmt_tier(tier_bps),
+        "stop_reason": stop_reason,
+    })
+
+
+def _push_effective_to_switch(locked_snapshot):
+    """把 FSM 当前生效档/停发推给样例交换机（锁外调用）。"""
+    tier = locked_snapshot["effective_tier_bps"]
+    reason = locked_snapshot["stop_reason"]
+    try:
+        if tier is None:
+            r = requests.post(SWITCH_URL + "/control/effective",
+                              json={"tier_bps": None, "reason": reason},
+                              timeout=NEG_TIMEOUT_S)
+        else:
+            r = requests.post(SWITCH_URL + "/control/effective",
+                              json={"tier_bps": tier}, timeout=3)
+        r.raise_for_status()
+        data = r.json()
+        with lock:
+            switch_summary["reachable"] = True
+            switch_summary["effective_tier_bps"] = data.get("effective_tier_bps")
+            switch_summary["stop_reason"] = data.get("stop_reason")
+        return True
+    except requests.RequestException as exc:
+        with lock:
+            switch_summary["reachable"] = False
+            switch_summary["stop_reason"] = "生效档下发失败（%s）" % exc.__class__.__name__
+        return False
+
+
+def negotiation_worker(gen, local_tiers, peer_tiers, delay_s):
+    """一次协商的完整流程：同步对端配置 → 发协商 → 收回执 → 生效/停发。
+
+    全程以 gen 做新旧判别：FSM 只接受与当前代号一致的回执；对端同样
+    按代号作废旧请求，双端都只认按最新设置发起的协商。
+    """
+    # 1) 先把本端允许档同步给对端：撤档/无共同档时对端立即停发
+    try:
+        requests.post(SWITCH_URL + "/control/peer_tiers",
+                      json={"local_tiers": sorted(local_tiers)}, timeout=3)
+    except requests.RequestException as exc:
+        with lock:
+            if fsm.gen == gen:
+                fsm.request_failed(gen, "同步允许档失败:%s" % exc.__class__.__name__)
+                _neg_record("neg_failed", fsm.last_event)
+        return
+
+    with lock:
+        if fsm.gen != gen:
+            _neg_record("neg_stale",
+                        "代号 %d 在同步阶段已被新配置取代，本次协商作废" % gen,
+                        gen=gen)
+            return  # 等待期间已有更新的配置，本次协商作废
+        fsm.request_sent(gen)
+        _neg_record("negotiate",
+                    "已发起代号 %d 协商，回执延迟 %g 秒，共同档候选 %s"
+                    % (gen, delay_s,
+                       [fmt_tier(t) for t in fsm.common_tiers(peer_tiers)]))
+        snap = fsm.snapshot()
+
+    # 2) 配置变更后立即把停发/旧档状态推给对端（不等回执）
+    with lock:
+        if fsm.gen != gen:
+            return
+    _push_effective_to_switch(snap)
+
+    # 3) 发起协商（对端按 delay_s 延迟回执；延迟期间值班员可改配置）
+    try:
+        resp = requests.post(
+            SWITCH_URL + "/control/negotiate",
+            json={"gen": gen, "local_tiers": sorted(local_tiers),
+                  "reply_delay_s": delay_s},
+            timeout=NEG_TIMEOUT_S)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as exc:
+        with lock:
+            if fsm.gen != gen:
+                _neg_record("neg_stale",
+                            "代号 %d 的失败结果晚到（当前 %d），忽略" % (gen, fsm.gen),
+                            gen=gen)
+                return
+            fsm.request_failed(gen, exc.__class__.__name__)
+            _neg_record("neg_failed", fsm.last_event,
+                        stop_reason=fsm.stop_reason)
+            snap = fsm.snapshot()
+        _push_effective_to_switch(snap)
+        return
+
+    reply_gen = int(data.get("gen", -1))
+    superseded = bool(data.get("superseded"))
+    reply_peer = data.get("peer_tiers") or []
+
+    # 4) 回执进 FSM：代号不符/对端已作废 → 旧回执档位不生效
+    with lock:
+        if reply_gen != gen:
+            _neg_record("neg_stale",
+                        "收到代号 %d 的回执，与本次代号 %d 不符，忽略"
+                        % (reply_gen, gen), gen=gen)
+            return
+        if superseded:
+            # 对端已见过更新代号：本回执对应的是旧设置，其中档位即便仍可用
+            # 也不能生效；FSM 状态（停发/旧档）保持不变
+            fsm.last_event = ("代号 %d 的回执被对端标记为已作废（superseded），"
+                              "旧档位不生效" % gen)
+            _neg_record("neg_stale", fsm.last_event, gen=gen)
+            return
+        if fsm.gen != gen:
+            _neg_record("neg_stale",
+                        "代号 %d 回执到达时配置已更新到代号 %d，忽略"
+                        % (gen, fsm.gen), gen=gen)
+            return
+        outcome = fsm.apply_reply(gen, reply_peer, superseded=False)
+        if outcome == "stale":
+            _neg_record("neg_stale", fsm.last_event, gen=gen)
+            return
+        if outcome == "linked":
+            _neg_record("neg_linked", fsm.last_event,
+                        tier_bps=fsm.effective_tier)
+        else:
+            _neg_record("neg_stopped", fsm.last_event,
+                        stop_reason=fsm.stop_reason)
+        snap = fsm.snapshot()
+        # 协商成功后把端口线速同步为生效档，保证 32 位计数器解算约束一致
+        if fsm.effective_tier is not None:
+            config["line_rate_bps"] = float(fsm.effective_tier)
+
+    # 5) 生效档/停发推送给样例交换机限发（再次确认代号未被取代）
+    with lock:
+        if fsm.gen != gen:
+            return
+    _push_effective_to_switch(snap)
+
+
+def start_negotiation_locked(delay_s):
+    """按 FSM 当前设置启动一次协商线程。调用方须持有 lock。"""
+    gen = fsm.gen
+    local = set(fsm.local_tiers)
+    peer = set(fsm.peer_tiers)
+    t = threading.Thread(target=negotiation_worker,
+                         args=(gen, local, peer, delay_s), daemon=True)
+    t.start()
+
+
 # ---------------------------------------------------------------- 页面
 
 def _fmt_bps(bps):
@@ -170,6 +360,7 @@ def _fmt_bytes(n):
 
 app.jinja_env.filters["fmt_bps"] = _fmt_bps
 app.jinja_env.filters["fmt_bytes"] = _fmt_bytes
+app.jinja_env.filters["fmt_tier"] = fmt_tier
 
 
 def _switch_state():
@@ -200,6 +391,10 @@ def _snapshot():
             "last_rate_ts": (time.strftime("%H:%M:%S", time.localtime(rate_ts))
                              if rate_ts else None),
             "history": list(state["history"]),
+            "neg": fsm.snapshot(),
+            "neg_delay_s": neg_delay_s,
+            "neg_history": list(neg_history),
+            "switch_summary": dict(switch_summary),
         }
 
 
@@ -228,6 +423,13 @@ def index():
         traffic_mbps=("%g" % (switch["traffic_bps"] / 1e6)) if switch else "",
         switch=switch,
         history=snap["history"][-40:][::-1],
+        neg=snap["neg"],
+        neg_status_labels=NEG_STATUS_LABELS,
+        neg_delay_s=snap["neg_delay_s"],
+        neg_history=snap["neg_history"][-25:][::-1],
+        canonical_tiers=CANONICAL_TIERS,
+        fmt_tier=fmt_tier,
+        switch_summary=snap["switch_summary"],
     )
 
 
@@ -244,6 +446,10 @@ def api_state():
         "last_rate_bps": snap["last_rate_bps"],
         "last_rate_ts": snap["last_rate_ts"],
         "history": snap["history"][-50:],
+        "neg": snap["neg"],
+        "neg_delay_s": snap["neg_delay_s"],
+        "neg_history": snap["neg_history"][-50:],
+        "switch_summary": snap["switch_summary"],
     })
 
 
@@ -288,9 +494,16 @@ def update_config():
 def inject_reboot():
     try:
         requests.post(SWITCH_URL + "/control/reboot", timeout=3)
-        flash("已命令样例交换机重启（计数器清零、启动标识更换）")
+        flash("已命令样例交换机重启（计数器清零、启动标识更换、协商结果失效）")
     except requests.RequestException as exc:
         flash("重启指令发送失败：%s" % exc)
+    with lock:
+        # 对端重启后协商结果失效：本端同步停发，等待值班员重新协商
+        fsm.effective_tier = None
+        fsm.status = STOPPED
+        fsm.stop_reason = "设备重启，协商结果失效，等待重新协商"
+        fsm.gen += 1
+        _neg_record("neg_stopped", fsm.stop_reason, stop_reason=fsm.stop_reason)
     return redirect(url_for("index"))
 
 
@@ -320,7 +533,70 @@ def inject_resume():
     return redirect(url_for("index"))
 
 
+# ---------------------------------------------------------------- 协商路由
+
+def _parse_tier_checkboxes(form, prefix):
+    """解析形如 local_tier_10000000000 的勾选框，返回档位集合。"""
+    tiers = set()
+    for tier in CANONICAL_TIERS:
+        if form.get("%s%d" % (prefix, tier)):
+            tiers.add(tier)
+    return tiers
+
+
+@app.route("/negotiation/config", methods=["POST"])
+def negotiation_config():
+    """值班员改两端允许档/回执延迟：代号加一并按最新设置重新发起协商。"""
+    global neg_delay_s
+    try:
+        delay = float(request.form.get("reply_delay_s", 0) or 0)
+        if not (0 <= delay <= 60):
+            raise ValueError("延迟超出范围")
+    except ValueError:
+        flash("回执延迟无效，未应用")
+        return redirect(url_for("index"))
+    local = _parse_tier_checkboxes(request.form, "local_tier_")
+    peer = _parse_tier_checkboxes(request.form, "peer_tier_")
+    with lock:
+        neg_delay_s = delay
+        try:
+            event = fsm.configure(local, peer)
+        except ValueError as exc:
+            flash("档位设置无效：%s" % exc)
+            return redirect(url_for("index"))
+        gen = fsm.gen
+        event_detail = fsm.last_event
+        stop_reason = fsm.stop_reason
+        _neg_record("configure", event_detail, stop_reason=stop_reason)
+        snap = fsm.snapshot()
+        start_negotiation_locked(delay)
+    # 无共同档/撤档导致的立即停发先推给对端，工作线程随后还会再推一次
+    if event in ("no_common", "local_withdraw", "peer_withdraw", "waiting"):
+        _push_effective_to_switch(snap)
+    flash("已按代号 %d 更新配置并发起协商（本端 %s ｜ 对端 %s ｜ 回执延迟 %g 秒）"
+          % (gen, [fmt_tier(t) for t in snap["local_tiers"]],
+             [fmt_tier(t) for t in snap["peer_tiers"]], delay))
+    return redirect(url_for("index"))
+
+
+@app.route("/negotiation/restart", methods=["POST"])
+def negotiation_restart():
+    """不改配置，按当前设置重新发起一次协商（代号仍加一，旧在途回执作废）。"""
+    with lock:
+        fsm.gen += 1
+        fsm.status = NEGOTIATING
+        fsm.last_event = "手动重新发起代号 %d 协商" % fsm.gen
+        _neg_record("negotiate", fsm.last_event)
+        delay = neg_delay_s
+        start_negotiation_locked(delay)
+    flash("已按代号 %d 重新发起协商" % fsm.gen)
+    return redirect(url_for("index"))
+
+
 if __name__ == "__main__":
     threading.Thread(target=poller_loop, daemon=True).start()
+    # 启动后按默认全档位自动发起一次协商，使演练页开箱即有生效档
+    with lock:
+        start_negotiation_locked(neg_delay_s)
     app.run(host="0.0.0.0", port=int(os.environ.get("APP_PORT", "8080")),
             threaded=True)

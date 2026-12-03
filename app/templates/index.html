@@ -61,6 +61,70 @@
   </div>
 </div>
 
+<h2>联口协商模式</h2>
+<div class="cards">
+  <div class="card">
+    <div class="k">协商状态（代号 {{ neg.gen }}）</div>
+    <div class="v {{ 'ok' if neg.status == 'linked' else ('bad' if neg.status == 'stopped' else 'warn') }}">{{ neg_status_labels.get(neg.status, neg.status) }}</div>
+    <div class="muted">{{ neg.last_event }}</div>
+  </div>
+  <div class="card">
+    <div class="k">实际发送档（对端按此限发）</div>
+    <div class="v {{ 'ok' if neg.transmitting else 'bad' }}">{{ neg.effective_tier_label }}</div>
+    <div class="muted">{% if neg.transmitting %}已同步为测速线速上限{% else %}停发中：{{ neg.stop_reason }}{% endif %}</div>
+  </div>
+  <div class="card">
+    <div class="k">本端允许档 ｜ 对端允许档</div>
+    <div class="v" style="font-size:15px">{{ neg.local_tiers | map('fmt_tier') | join(' / ') if neg.local_tiers else '（空）' }}</div>
+    <div class="muted">对端：{{ neg.peer_tiers | map('fmt_tier') | join(' / ') if neg.peer_tiers else '（空）' }}</div>
+  </div>
+  <div class="card">
+    <div class="k">当前共同档（取最高档生效）</div>
+    <div class="v" style="font-size:15px">{{ neg.common_tiers | map('fmt_tier') | join(' / ') if neg.common_tiers else '无共同档' }}</div>
+    <div class="muted">最近生效代号：{{ neg.last_applied_gen if neg.last_applied_gen is not none else '—' }}</div>
+  </div>
+</div>
+
+<form method="post" action="{{ url_for('negotiation_config') }}">
+  <table style="width:auto;display:inline-block;vertical-align:top">
+    <tr><th>速率档位</th><th>本端允许</th><th>对端允许</th></tr>
+    {% for t in canonical_tiers %}
+    <tr>
+      <td>{{ fmt_tier(t) }}（{{ t }} bps）</td>
+      <td style="text-align:center"><input type="checkbox" name="local_tier_{{ t }}" {% if t in neg.local_tiers %}checked{% endif %}></td>
+      <td style="text-align:center"><input type="checkbox" name="peer_tier_{{ t }}" {% if t in neg.peer_tiers %}checked{% endif %}></td>
+    </tr>
+    {% endfor %}
+  </table>
+  <div style="display:inline-block;margin-left:20px;vertical-align:top;max-width:420px">
+    <p>协商回执延迟(秒)
+      <input class="narrow" type="number" name="reply_delay_s" step="any" min="0" max="60" value="{{ neg_delay_s }}">
+      <span class="muted">（让对端回执晚到；等待期间仍可改配置重新协商）</span>
+    </p>
+    <button type="submit">应用配置并发起协商</button>
+    <p class="muted">每次应用都会令协商代号 +1：两端只认按最新设置发起的协商，
+      旧代号回执里的档位即便仍可用也不生效；无共同档或任一端撤下在用档时立即停发，
+      旧档仍获两端支持时等待回执期间继续按旧档发送。</p>
+  </div>
+</form>
+<form class="inline" method="post" action="{{ url_for('negotiation_restart') }}" style="margin-top:8px">
+  <button type="submit">按当前设置重新发起协商</button>
+</form>
+
+<table style="margin-top:10px">
+  <tr><th>时间</th><th>代号</th><th>事件</th><th>生效档</th><th>状态</th><th>说明 / 停发原因</th></tr>
+  {% for h in neg_history %}
+  <tr>
+    <td>{{ h.ts }}</td>
+    <td>{{ h.gen }}</td>
+    <td class="{{ 'ok' if h.event == 'neg_linked' else ('bad' if h.event in ('neg_stopped','neg_failed') else 'warn') }}">{{ status_labels.get(h.event, h.event) }}</td>
+    <td>{{ h.tier_label }}</td>
+    <td>{{ neg_status_labels.get(h.fsm_status, h.fsm_status) }}</td>
+    <td>{{ h.detail }}{% if h.stop_reason %} ｜ 停发原因：{{ h.stop_reason }}{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+
 <h2>参数设置</h2>
 <form method="post" action="{{ url_for('update_config') }}">
   端口线速(Mbps) <input type="number" name="line_rate_mbps" step="any" min="0.1" value="{{ line_rate_mbps }}">
@@ -86,12 +150,15 @@
 <h2>样例交换机状态</h2>
 {% if switch %}
 <table>
-  <tr><th>启动标识</th><th>运行时长</th><th>模拟流量</th><th>当前计数器</th><th>不应答剩余</th></tr>
+  <tr><th>启动标识</th><th>运行时长</th><th>模拟流量</th><th>当前计数器</th><th>实际发送档</th><th>累计发送字节</th><th>停发原因</th><th>不应答剩余</th></tr>
   <tr>
     <td>{{ switch.boot_id }}</td>
     <td>{{ switch.uptime_s }} s</td>
     <td>{{ switch.traffic_bps | fmt_bps }}</td>
     <td>{{ switch.counter }}</td>
+    <td class="{{ 'ok' if switch.effective_tier_bps is not none else 'bad' }}">{{ switch.effective_tier_label }}</td>
+    <td>{{ switch.sent_bytes }}</td>
+    <td>{{ switch.stop_reason if switch.effective_tier_bps is none else '—' }}</td>
     <td>{{ switch.silent_remaining_s }} s</td>
   </tr>
 </table>
